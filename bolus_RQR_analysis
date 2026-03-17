@@ -10,7 +10,6 @@
 #   and generates diagnostic plots.
 # ============================================================
 
-# --- Load required packages ---------------------------------
 suppressPackageStartupMessages({
   library(glmmTMB)
   library(dplyr)
@@ -18,147 +17,189 @@ suppressPackageStartupMessages({
   library(HMMpa)
   library(bellreg)
   library(LambertW)
-  library(gsl)
+  library(patchwork)
+  library(cold)
 })
 
-getOption("digits")
-options(scipen = 10,"digits" = 4)
-rqr_bell <- function(y, mu) {
-  stopifnot(length(y) == length(mu))
-  pval <- numeric(length(y))
-  for (i in seq_along(y)) {
-    # dbell / pbell from bellreg expect parameter W(...) 
-    if (y[i] == 0) {
-      pval[i] <- dbell(y[i], W(mu[i])) * runif(1)
-    } else {
-      pval[i] <- pbell(y[i] - 1, W(mu[i])) + dbell(y[i], W(mu[i])) * runif(1)
-    }
-  }
-  pval <- pmin(pmax(pval, 1e-10), 1 - 1e-10)
-  qnorm(pval)
+options(scipen = 10, digits = 4)
+
+clip_prob <- function(p, eps = 1e-10) {
+  pmin(pmax(p, eps), 1 - eps)
 }
 
-rqr_gp <- function(y, mu, phi_sq) {
-  # phi_sq := sigma(gp_mixed) per glmmTMB doc (phi^2)
+# ------------------------------------------------------------
+# Safe GP CDF wrappers
+# ------------------------------------------------------------
+pgenpois_safe_scalar <- function(q, lambda1, lambda2) {
+  if (!is.finite(q) || q < 0) return(0)
+  val <- suppressWarnings(HMMpa::pgenpois(q, lambda1, lambda2))
+  if (!is.finite(val) || is.na(val)) return(NA_real_)
+  val
+}
+
+pgenpois_safe <- function(q, lambda1, lambda2) {
+  mapply(
+    FUN = pgenpois_safe_scalar,
+    q = q,
+    lambda1 = lambda1,
+    lambda2 = lambda2
+  )
+}
+
+# ------------------------------------------------------------
+# Generalized Poisson RQR
+# glmmTMB genpois: sigma() = phi^2
+# phi = sqrt(phi_sq), alpha = 1 - 1/phi
+# HMMpa mapping: lambda1 = mu * (1 - alpha), lambda2 = alpha
+# ------------------------------------------------------------
+rqr_gp <- function(y, mu, phi_sq, seed = NULL) {
+  if (!is.null(seed)) set.seed(seed)
+  
   stopifnot(length(y) == length(mu))
   if (!is.finite(phi_sq) || phi_sq <= 0) {
-    stop("phi_sq must be finite and > 0 (sigma(gp_mixed)).")
+    stop("phi_sq must be finite and > 0.")
   }
-  # Compute alpha from phi: phi = sqrt(phi_sq), alpha = 1 - 1/phi
+  
   phi <- sqrt(phi_sq)
   alpha <- 1 - 1 / phi
-  
-  # Warn if alpha outside typical 0 <= alpha < 1 (HMMpa / Joe & Zhu expects h>=0 typically)
-  if (alpha < -0.99 || alpha >= 1) {
-    warning(sprintf("Computed alpha = %g is outside expected range. Clamping to [-0.99, 0.999].", alpha))
-  }
   alpha <- pmin(pmax(alpha, -0.99), 0.999)
   
-  # Map mu,alpha -> HMMpa params
   lambda1 <- mu * (1 - alpha)
   lambda2 <- alpha
   
-  # numeric safety
-  lambda1 <- pmax(lambda1, 1e-8)
+  lambda1 <- pmax(lambda1, 1e-10)
   lambda2 <- pmin(pmax(lambda2, -0.99), 0.999)
   
-  # compute p-values elementwise (suppress warnings from HMMpa if needed)
-  pval <- suppressWarnings(
-    HMMpa::pgenpois(y - 1, lambda1, lambda2) +
-      HMMpa::dgenpois(y, lambda1, lambda2) * runif(length(y))
-  )
-  pval[!is.finite(pval)] <- 0.5
-  pval <- pmin(pmax(pval, 1e-10), 1 - 1e-10)
-  qnorm(pval)
+  lower <- pgenpois_safe(y - 1, lambda1, lambda2)
+  mass  <- suppressWarnings(HMMpa::dgenpois(y, lambda1, lambda2))
+  
+  lower[!is.finite(lower)] <- NA_real_
+  mass[!is.finite(mass)]   <- NA_real_
+  
+  u <- runif(length(y))
+  pval <- lower + mass * u
+  
+  bad <- !is.finite(pval) | is.na(pval)
+  if (any(bad)) {
+    upper <- pgenpois_safe(y, lambda1, lambda2)
+    pval[bad] <- ((lower + upper) / 2)[bad]
+  }
+  
+  qnorm(clip_prob(pval))
 }
 
-# (Bolus)
-#------------------------------------------------------------
-poi_model <- glmmTMB(y ~ group * time + (1 + time | id), 
-                         data = bolus, family = poisson)
+# ------------------------------------------------------------
+# Bell RQR
+# bellreg uses parameter theta = W(mu)
+# ------------------------------------------------------------
+rqr_bell <- function(y, mu, seed = NULL) {
+  if (!is.null(seed)) set.seed(seed)
+  
+  stopifnot(length(y) == length(mu))
+  
+  theta <- LambertW::W(mu)
+  
+  lower <- mapply(function(yy, th) {
+    if (yy - 1 < 0) return(0)
+    suppressWarnings(bellreg::pbell(yy - 1, th))
+  }, y, theta)
+  
+  mass <- mapply(function(yy, th) {
+    suppressWarnings(bellreg::dbell(yy, th))
+  }, y, theta)
+  
+  lower[!is.finite(lower)] <- NA_real_
+  mass[!is.finite(mass)]   <- NA_real_
+  
+  u <- runif(length(y))
+  pval <- lower + mass * u
+  
+  bad <- !is.finite(pval) | is.na(pval)
+  if (any(bad)) {
+    upper <- mapply(function(yy, th) {
+      suppressWarnings(bellreg::pbell(yy, th))
+    }, y[bad], theta[bad])
+    pval[bad] <- ((lower[bad] + upper) / 2)
+  }
+  
+  qnorm(clip_prob(pval))
+}
+set.seed(101)
 
-nb1_model<- glmmTMB(y ~ group * time + (1 + time | id), 
-                     data = bolus, family = nbinom1)
+data("bolus", package = "cold")
 
-nb_model <- glmmTMB(y ~ group * time + (1 + time | id), 
-                     data = bolus, family = nbinom2)
-
-bell_model<- glmmTMB(y ~ group * time + (1 + time | id), 
-                      data = bolus, family = glmmTMB::bell())
-
-gep_model <- glmmTMB(y ~ group * time + (1 + time | id), 
-                    data = bolus, family = glmmTMB::genpois())
-
-
-model_comparison <- data.frame(
-  Model = c("Poisson", "NB1", "NB2", "BellMM", "Gen. Poisson"),
-  AIC = c(AIC(poisson_mixed), AIC(nb1_mixed), AIC(nb2_mixed), AIC(bell_mixed), AIC(gp_mixed)),
-  BIC = c(BIC(poisson_mixed), BIC(nb1_mixed), BIC(nb2_mixed), BIC(bell_mixed), BIC(gp_mixed)),
-  LogLik = c(logLik(poisson_mixed), logLik(nb1_mixed), logLik(nb2_mixed), logLik(bell_mixed), logLik(gp_mixed))
+poi_model <- glmmTMB(
+  y ~ group * time + (1 + time | id),
+  data = bolus, family = poisson()
 )
 
+nb1_model <- glmmTMB(
+  y ~ group * time + (1 + time | id),
+  data = bolus, family = nbinom1()
+)
 
-phi_sq_gp <- sigma(gep_model) # GP → φ² (Consul & Famoye, glmmTMB doc.)
-data("bolus")
+nb2_model <- glmmTMB(
+  y ~ group * time + (1 + time | id),
+  data = bolus, family = nbinom2()
+)
+
+bell_model <- glmmTMB(
+  y ~ group * time + (1 + time | id),
+  data = bolus, family = bell()
+)
+
+gp_model <- glmmTMB(
+  y ~ group * time + (1 + time | id),
+  data = bolus, family = genpois()
+)
+
 y <- bolus$y
-# Conditional (random effects )
-mu_poi_c  <- fitted(poi_model)
-mu_nb1_c  <- fitted(nb1_model)
-mu_nb2_c  <- fitted(nb_model)
+
+# Conditional means
 mu_bell_c <- fitted(bell_model)
-mu_gp_c   <- fitted(gep_model)
+mu_gp_c   <- fitted(gp_model)
 
-# Unconditional 
-mu_poi_m  <- predict(poi_model,  re.form = NA, type = "response")
-mu_nb1_m  <- predict(nb1_model,  re.form = NA, type = "response")
-mu_nb2_m  <- predict(nb_model,   re.form = NA, type = "response")
+# Unconditional means
 mu_bell_m <- predict(bell_model, re.form = NA, type = "response")
-mu_gp_m   <- predict(gep_model,  re.form = NA, type = "response")
+mu_gp_m   <- predict(gp_model,   re.form = NA, type = "response")
 
-# ============================================================
-#  RQR 
-# ============================================================
+phi_sq_gp <- sigma(gp_model)
 
-# Conditional (birey düzeyinde)
-rqr_poi_cond  <- residuals(poi_model,  type = "dunn-smyth", re.form = NULL)
-rqr_nb1_cond  <- residuals(nb1_model,  type = "dunn-smyth", re.form = NULL)
-rqr_nb2_cond  <- residuals(nb_model,   type = "dunn-smyth", re.form = NULL)
-rqr_gp_cond   <- rqr_gp(y, mu_gp_c, phi_sq_gp)
-rqr_bell_cond <- rqr_bell(y, mu_bell_c)
+# Built-in glmmTMB residuals
+rqr_poi_cond <- residuals(poi_model, type = "dunn-smyth", re.form = NULL)
+rqr_nb1_cond <- residuals(nb1_model, type = "dunn-smyth", re.form = NULL)
+rqr_nb2_cond <- residuals(nb2_model, type = "dunn-smyth", re.form = NULL)
 
-# Unconditional (popülasyon düzeyinde)
-rqr_poi_uncond  <- residuals(poi_model,  type = "dunn-smyth", re.form = NA)
-rqr_nb1_uncond  <- residuals(nb1_model,  type = "dunn-smyth", re.form = NA)
-rqr_nb2_uncond  <- residuals(nb_model,   type = "dunn-smyth", re.form = NA)
-rqr_gp_uncond   <- rqr_gp(y, mu_gp_m, phi_sq_gp)
-rqr_bell_uncond <- rqr_bell(y, mu_bell_m)
+rqr_poi_uncond <- residuals(poi_model, type = "dunn-smyth", re.form = NA)
+rqr_nb1_uncond <- residuals(nb1_model, type = "dunn-smyth", re.form = NA)
+rqr_nb2_uncond <- residuals(nb2_model, type = "dunn-smyth", re.form = NA)
 
+# Custom residuals
+rqr_gp_cond   <- rqr_gp(y, mu_gp_c, phi_sq_gp, seed = 100)
+rqr_gp_uncond <- rqr_gp(y, mu_gp_m, phi_sq_gp, seed = 100)
 
-# ============================================================
-
+rqr_bell_cond   <- rqr_bell(y, mu_bell_c, seed = 100)
+rqr_bell_uncond <- rqr_bell(y, mu_bell_m, seed = 100)
 rqr_df <- bind_rows(
-  data.frame(Model = "Poisson", Type = "Conditional", RQR = rqr_poi_cond),
-  data.frame(Model = "Poisson", Type = "Unconditional",    RQR = rqr_poi_uncond),
-  data.frame(Model = "NB1",     Type = "Conditional", RQR = rqr_nb1_cond),
-  data.frame(Model = "NB1",     Type = "Unconditional",    RQR = rqr_nb1_uncond),
-  data.frame(Model = "NB2",     Type = "Conditional", RQR = rqr_nb2_cond),
-  data.frame(Model = "NB2",     Type = "Unconditional",    RQR = rqr_nb2_uncond),
-  data.frame(Model = "BellMM",  Type = "Conditional", RQR = rqr_bell_cond),
-  data.frame(Model = "BellMM",  Type = "Unconditional",    RQR = rqr_bell_uncond),
-  data.frame(Model = "GenPois", Type = "Conditional", RQR = rqr_gp_cond),
-  data.frame(Model = "GenPois", Type = "Unconditional",    RQR = rqr_gp_uncond)
+  data.frame(Model = "Poisson", Type = "Conditional",   RQR = rqr_poi_cond),
+  data.frame(Model = "Poisson", Type = "Unconditional", RQR = rqr_poi_uncond),
+  data.frame(Model = "NB1",     Type = "Conditional",   RQR = rqr_nb1_cond),
+  data.frame(Model = "NB1",     Type = "Unconditional", RQR = rqr_nb1_uncond),
+  data.frame(Model = "NB2",     Type = "Conditional",   RQR = rqr_nb2_cond),
+  data.frame(Model = "NB2",     Type = "Unconditional", RQR = rqr_nb2_uncond),
+  data.frame(Model = "BellMM",  Type = "Conditional",   RQR = rqr_bell_cond),
+  data.frame(Model = "BellMM",  Type = "Unconditional", RQR = rqr_bell_uncond),
+  data.frame(Model = "GenPois", Type = "Conditional",   RQR = rqr_gp_cond),
+  data.frame(Model = "GenPois", Type = "Unconditional", RQR = rqr_gp_uncond)
 )
 
-# ============================================================
-#  Normality(Shapiro–Wilk)
-# ============================================================
 
 summary_table <- rqr_df %>%
   group_by(Model, Type) %>%
   summarise(
-    RQR.mean = mean(RQR, na.rm = TRUE),
-    RQR.sd   = sd(RQR, na.rm = TRUE),
-    Shapiro.p = tryCatch(shapiro.test(RQR)$p.value, error = function(e) NA_real_),
+    RQR_mean = mean(RQR, na.rm = TRUE),
+    RQR_sd   = sd(RQR, na.rm = TRUE),
+    Shapiro_p = tryCatch(shapiro.test(RQR)$p.value, error = function(e) NA_real_),
     .groups = "drop"
   )
 
@@ -190,3 +231,12 @@ p_qq <- ggplot(rqr_df, aes(sample = RQR, color = Type)) +
 
 (p_hist | p_qq) + 
   plot_annotation(title = "Conditional vs Unconditional RQR / Dunn–Smyth Residuals (BellMM, Poisson, NB1, NB2, GenPois Models)")
+
+model_comparison <- data.frame(
+  Model = c("Poisson", "NB1", "NB2", "BellMM", "Gen. Poisson"),
+  AIC = c(AIC(poisson_mixed), AIC(nb1_mixed), AIC(nb2_mixed), AIC(bell_mixed), AIC(gp_mixed)),
+  BIC = c(BIC(poisson_mixed), BIC(nb1_mixed), BIC(nb2_mixed), BIC(bell_mixed), BIC(gp_mixed)),
+  LogLik = c(logLik(poisson_mixed), logLik(nb1_mixed), logLik(nb2_mixed), logLik(bell_mixed), logLik(gp_mixed))
+)
+
+
