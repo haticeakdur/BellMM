@@ -148,11 +148,17 @@ rqr_gp <- function(y, mu, phi_sq, seed = NULL) {
   }
   
   phi <- sqrt(phi_sq)
-  alpha <- 1 - 1 / phi
+  
   
   # mild clipping for numerical stability
-  alpha <- pmin(pmax(alpha, -0.99), 0.999)
+ 
+  alpha_raw <- 1 - 1 / phi
   
+  alpha <- pmin(pmax(alpha_raw, -0.99), 0.999)
+  
+  if (any(abs(alpha - alpha_raw) > .Machine$double.eps)) {
+    warning("Some alpha values were clipped for numerical stability in the GP CDF/PMF computation.")
+  }
   lambda1 <- mu * (1 - alpha)
   lambda2 <- alpha
   
@@ -409,6 +415,12 @@ worm_df <- rqr_df %>%
     out
   }) %>%
   ungroup()
+
+
+
+
+
+
 
 p_worm <- ggplot(worm_df, aes(x = theo, y = diff)) +
   geom_point(alpha = 0.45, size = 0.9) +
