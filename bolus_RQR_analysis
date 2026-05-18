@@ -34,19 +34,34 @@ clip_prob <- function(p, eps = 1e-10) {
   pmin(pmax(p, eps), 1 - eps)
 }
 
+valid_genpois_par <- function(lambda1, lambda2, tol = 1e-12) {
+  is.finite(lambda1) & lambda1 > 0 &
+    is.finite(lambda2) &
+    lambda2 > (-1 + tol) &
+    lambda2 < (1 - tol)
+}
+
 # ------------------------------------------------------------
-# Standalone Generalized Poisson pmf/cdf
+# Safer standalone Generalized Poisson pmf/cdf
 #
-# Parameterization used here:
+# Consul--Famoye type parameterization:
+#
 # P(Y = y) =
-#   lambda1 * (lambda1 + lambda2 * y)^(y - 1) * exp(-(lambda1 + lambda2 * y)) / y!
+#   lambda1 * (lambda1 + lambda2 * y)^(y - 1)
+#   * exp(-(lambda1 + lambda2 * y)) / y!
 #
-# Support requires:
-#   y = 0,1,2,...
+# Here we enforce the usual safe parameter region:
 #   lambda1 > 0
-#   lambda1 + lambda2*y > 0
+#   -1 < lambda2 < 1
+#
+# If lambda2 is outside this range, NA is returned.
+# This is deliberate: for Dunn--Smyth residuals we do not want
+# to compute residuals from a clamped or modified distribution.
 # ------------------------------------------------------------
-dgenpois_custom <- function(x, lambda1, lambda2, log = FALSE) {
+
+dgenpois_custom <- function(x, lambda1, lambda2, log = FALSE,
+                            check_range = TRUE, tol = 1e-12) {
+  
   n <- max(length(x), length(lambda1), length(lambda2))
   x <- rep_len(x, n)
   lambda1 <- rep_len(lambda1, n)
@@ -65,15 +80,21 @@ dgenpois_custom <- function(x, lambda1, lambda2, log = FALSE) {
       next
     }
     
-    # parameter validity
+    # Parameter validity
     if (!is.finite(l1) || l1 <= 0 || !is.finite(l2)) {
+      out[j] <- NA_real_
+      next
+    }
+    
+    # Usual generalized Poisson parameter range
+    if (check_range && !valid_genpois_par(l1, l2, tol = tol)) {
       out[j] <- NA_real_
       next
     }
     
     term <- l1 + xx * l2
     
-    # support condition
+    # Support condition
     if (!is.finite(term) || term <= 0) {
       out[j] <- if (log) -Inf else 0
       next
@@ -92,13 +113,18 @@ dgenpois_custom <- function(x, lambda1, lambda2, log = FALSE) {
   out
 }
 
-pgenpois_custom <- function(q, lambda1, lambda2) {
+
+pgenpois_custom <- function(q, lambda1, lambda2,
+                            check_range = TRUE,
+                            tol = 1e-12,
+                            warn = TRUE) {
+  
   n <- max(length(q), length(lambda1), length(lambda2))
   q <- rep_len(q, n)
   lambda1 <- rep_len(lambda1, n)
   lambda2 <- rep_len(lambda2, n)
   
-  out <- numeric(n)
+  out <- rep(NA_real_, n)
   
   for (j in seq_len(n)) {
     qq <- floor(q[j])
@@ -115,12 +141,38 @@ pgenpois_custom <- function(q, lambda1, lambda2) {
       next
     }
     
-    xs <- 0:qq
-    probs <- dgenpois_custom(xs, l1, l2, log = FALSE)
-    s <- sum(probs, na.rm = TRUE)
+    if (check_range && !valid_genpois_par(l1, l2, tol = tol)) {
+      out[j] <- NA_real_
+      next
+    }
     
-    # numerical safeguard
+    xs <- 0:qq
+    
+    probs <- dgenpois_custom(
+      x = xs,
+      lambda1 = l1,
+      lambda2 = l2,
+      log = FALSE,
+      check_range = check_range,
+      tol = tol
+    )
+    
+    if (anyNA(probs)) {
+      out[j] <- NA_real_
+      next
+    }
+    
+    s <- sum(probs)
+    
+    # Numerical safeguard only, not theoretical clamping of parameters
     out[j] <- min(max(s, 0), 1)
+  }
+  
+  if (warn && anyNA(out)) {
+    warning(
+      "Some generalized Poisson CDF values are NA because ",
+      "lambda1/lambda2 are outside the supported parameter range."
+    )
   }
   
   out
