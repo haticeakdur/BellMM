@@ -1,68 +1,598 @@
-# ============================================================
-# Title: Randomized Quantile Residuals (RQR) & Dunn–Smyth Residuals 
-#        for Mixed Count Models (Bolus Dataset)
-# Author: Hatice Tül Kübra Akdur
-# Collaborator: Prof. Ben Bolker
+# ======================================================================
+# Bolus application: model fitting, inference, and RQR diagnostics
 #
-# Description:
-#   This script fits Poisson, NB1, NB2, Generalized Poisson, and Bell mixed models 
-#   using glmmTMB, computes both Dunn–Smyth and Randomized Quantile Residuals (RQR),
-#   and generates diagnostic summaries and plots.
+# Models:
+#   PoissonMM, NB1MM, NB2MM, GPMM, BellMM
 #
-# Note:
-#   To avoid a hard dependency on HMMpa, generalized Poisson probabilities are
-#   computed via internal standalone implementations consistent with the
-#   parameterization used here.
-# ============================================================
+# Data:
+#   bolus dataset from the cold R package
+#
+# Analyses:
+#   1. Fit five competing count mixed models
+#   2. Numerical diagnostics
+#   3. Fixed-effect comparison
+#   4. AIC/BIC/log-likelihood comparison
+#   5. Four Bell specifications (M1--M4) and likelihood-ratio tests
+#   6. BellMM random-effect confidence intervals
+#   7. Dunn--Smyth / randomized quantile residuals
+#   8. Q--Q plots, histograms, and worm plots
+#
+# Dunn--Smyth residuals:
+#   Native glmmTMB support is used when available.
+#   For glmmTMB versions without native Bell/genpois support,
+#   standalone fallback routines are used.
+#
+# Bell/genpois Dunn--Smyth support in the development version:
+# https://github.com/glmmTMB/glmmTMB/pull/1282
+# ======================================================================
+
+
+# ----------------------------------------------------------------------
+# 1. Packages
+# ----------------------------------------------------------------------
 
 suppressPackageStartupMessages({
   library(glmmTMB)
-  library(dplyr)
-  library(ggplot2)
-  library(bellreg)
-  library(LambertW)
-  library(patchwork)
   library(cold)
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(patchwork)
+  library(knitr)
 })
 
 options(scipen = 10, digits = 4)
 
-# ------------------------------------------------------------
-# Utility
-# ------------------------------------------------------------
-clip_prob <- function(p, eps = 1e-10) {
-  pmin(pmax(p, eps), 1 - eps)
+set.seed(101)
+
+
+# ----------------------------------------------------------------------
+# 2. Output directories
+# ----------------------------------------------------------------------
+
+dir.create(
+  "results",
+  showWarnings = FALSE,
+  recursive = TRUE
+)
+
+dir.create(
+  "figures",
+  showWarnings = FALSE,
+  recursive = TRUE
+)
+
+
+# ----------------------------------------------------------------------
+# 3. Data preparation
+# ----------------------------------------------------------------------
+
+data("bolus", package = "cold")
+
+bolus_dat <- bolus %>%
+  mutate(
+    id = factor(id),
+    group = factor(group)
+  )
+
+# Reference category used in the manuscript
+bolus_dat$group <- relevel(
+  bolus_dat$group,
+  ref = "1mg"
+)
+
+str(bolus_dat)
+table(bolus_dat$group)
+nrow(bolus_dat)
+
+
+# ----------------------------------------------------------------------
+# 4. Common model specification
+# ----------------------------------------------------------------------
+
+bolus_formula <-
+  y ~ group * time + (1 + time | id)
+
+control_fit <- glmmTMBControl(
+  optCtrl = list(
+    iter.max = 10000,
+    eval.max = 10000
+  )
+)
+
+
+# ----------------------------------------------------------------------
+# 5. Fit competing mixed-effects models
+# ----------------------------------------------------------------------
+
+fit_pois_mm <- glmmTMB(
+  formula = bolus_formula,
+  family = poisson(link = "log"),
+  data = bolus_dat,
+  control = control_fit
+)
+
+fit_nb1_mm <- glmmTMB(
+  formula = bolus_formula,
+  family = nbinom1(link = "log"),
+  data = bolus_dat,
+  control = control_fit
+)
+
+fit_nb2_mm <- glmmTMB(
+  formula = bolus_formula,
+  family = nbinom2(link = "log"),
+  data = bolus_dat,
+  control = control_fit
+)
+
+fit_gp_mm <- glmmTMB(
+  formula = bolus_formula,
+  family = genpois(link = "log"),
+  data = bolus_dat,
+  control = control_fit
+)
+
+fit_bell_mm <- glmmTMB(
+  formula = bolus_formula,
+  family = bell(link = "log"),
+  data = bolus_dat,
+  control = control_fit
+)
+
+fits_all <- list(
+  PoissonMM = fit_pois_mm,
+  NB1MM     = fit_nb1_mm,
+  NB2MM     = fit_nb2_mm,
+  GPMM      = fit_gp_mm,
+  BellMM    = fit_bell_mm
+)
+
+
+# ----------------------------------------------------------------------
+# 6. Numerical diagnostics
+# ----------------------------------------------------------------------
+
+fit_diagnostics <- data.frame(
+  Model = names(fits_all),
+  
+  convergence = vapply(
+    fits_all,
+    function(x) x$fit$convergence,
+    numeric(1)
+  ),
+  
+  pdHess = vapply(
+    fits_all,
+    function(x) isTRUE(x$sdr$pdHess),
+    logical(1)
+  )
+)
+
+print(fit_diagnostics)
+
+write.csv(
+  fit_diagnostics,
+  "results/bolus_fit_diagnostics.csv",
+  row.names = FALSE
+)
+
+
+# ======================================================================
+# FIXED-EFFECT COMPARISON
+# ======================================================================
+
+# ----------------------------------------------------------------------
+# 7. Extract fixed effects
+# ----------------------------------------------------------------------
+
+extract_fixed <- function(fit, model_name) {
+  
+  cf <- as.data.frame(
+    summary(fit)$coefficients$cond
+  )
+  
+  cf$term <- rownames(cf)
+  rownames(cf) <- NULL
+  
+  cf %>%
+    transmute(
+      Model = model_name,
+      term = term,
+      Estimate = Estimate,
+      SE = `Std. Error`,
+      z = `z value`,
+      p = `Pr(>|z|)`
+    )
 }
 
-valid_genpois_par <- function(lambda1, lambda2, tol = 1e-12) {
-  is.finite(lambda1) & lambda1 > 0 &
-    is.finite(lambda2) &
-    lambda2 > (-1 + tol) &
-    lambda2 < (1 - tol)
-}
 
-# ------------------------------------------------------------
-# Safer standalone Generalized Poisson pmf/cdf
+fixed_all <- bind_rows(
+  lapply(
+    names(fits_all),
+    function(model_name) {
+      extract_fixed(
+        fits_all[[model_name]],
+        model_name
+      )
+    }
+  )
+)
+
+
+fixed_main_long <- fixed_all %>%
+  filter(term != "(Intercept)") %>%
+  mutate(
+    Parameter = case_when(
+      grepl(":", term) ~ "Group × Time",
+      grepl("^group", term) ~ "Group",
+      term == "time" ~ "Time",
+      TRUE ~ term
+    ),
+    
+    Estimate = round(Estimate, 4),
+    SE = round(SE, 4),
+    
+    `p-value` = ifelse(
+      p < 0.001,
+      "<0.001",
+      sprintf("%.3f", p)
+    )
+  ) %>%
+  select(
+    Model,
+    Parameter,
+    Estimate,
+    SE,
+    `p-value`
+  )
+
+print(fixed_main_long)
+
+
+write.csv(
+  fixed_main_long,
+  "results/bolus_fixed_effects.csv",
+  row.names = FALSE
+)
+
+
+knitr::kable(
+  fixed_main_long,
+  format = "latex",
+  booktabs = TRUE,
+  escape = FALSE,
+  caption = paste0(
+    "Fixed-effect estimates across the competing mixed models ",
+    "for the Bolus data."
+  ),
+  label = "fixed_comparison_bolus"
+)
+
+
+# ======================================================================
+# MODEL-FIT COMPARISON
+# ======================================================================
+
+# ----------------------------------------------------------------------
+# 8. AIC, BIC, log-likelihood
+# ----------------------------------------------------------------------
+
+fit_table <- data.frame(
+  Model = names(fits_all),
+  
+  AIC = vapply(
+    fits_all,
+    AIC,
+    numeric(1)
+  ),
+  
+  BIC = vapply(
+    fits_all,
+    BIC,
+    numeric(1)
+  ),
+  
+  logLik = vapply(
+    fits_all,
+    function(x) as.numeric(logLik(x)),
+    numeric(1)
+  )
+) %>%
+  
+  mutate(
+    Delta_AIC =
+      AIC - min(AIC),
+    
+    Delta_BIC =
+      BIC - min(BIC),
+    
+    Delta_logLik =
+      max(logLik) - logLik
+  ) %>%
+  
+  arrange(AIC)
+
+
+fit_table_main <- fit_table %>%
+  transmute(
+    Model,
+    `Delta AIC` = round(Delta_AIC, 3),
+    `Delta BIC` = round(Delta_BIC, 3),
+    `Delta logLik` = round(Delta_logLik, 3)
+  )
+
+print(fit_table_main)
+
+
+write.csv(
+  fit_table_main,
+  "results/bolus_model_fit_comparison.csv",
+  row.names = FALSE
+)
+
+
+# ======================================================================
+# FOUR BELL SPECIFICATIONS
+# ======================================================================
+
+# ----------------------------------------------------------------------
+# 9. M1--M4
+# ----------------------------------------------------------------------
+
+# M1: full BellMM
+M1 <- fit_bell_mm
+
+# M2: treatment-related terms removed, random effects retained
+M2 <- glmmTMB(
+  y ~ time + (1 + time | id),
+  family = bell(link = "log"),
+  data = bolus_dat,
+  control = control_fit
+)
+
+# M3: complete fixed-effects structure, no random effects
+M3 <- glmmTMB(
+  y ~ group * time,
+  family = bell(link = "log"),
+  data = bolus_dat,
+  control = control_fit
+)
+
+# M4: time only, no random effects
+M4 <- glmmTMB(
+  y ~ time,
+  family = bell(link = "log"),
+  data = bolus_dat,
+  control = control_fit
+)
+
+
+bell_four <- list(
+  M1 = M1,
+  M2 = M2,
+  M3 = M3,
+  M4 = M4
+)
+
+
+bell_model_summary <- data.frame(
+  Model = names(bell_four),
+  
+  logLik = vapply(
+    bell_four,
+    function(x) as.numeric(logLik(x)),
+    numeric(1)
+  ),
+  
+  AIC = vapply(
+    bell_four,
+    AIC,
+    numeric(1)
+  ),
+  
+  BIC = vapply(
+    bell_four,
+    BIC,
+    numeric(1)
+  ),
+  
+  convergence = vapply(
+    bell_four,
+    function(x) x$fit$convergence,
+    numeric(1)
+  ),
+  
+  pdHess = vapply(
+    bell_four,
+    function(x) isTRUE(x$sdr$pdHess),
+    logical(1)
+  )
+)
+
+print(bell_model_summary)
+
+
+write.csv(
+  bell_model_summary,
+  "results/bolus_bell_M1_M4_summary.csv",
+  row.names = FALSE
+)
+
+
+# ----------------------------------------------------------------------
+# 10. Likelihood-ratio comparisons
+# ----------------------------------------------------------------------
+
+# Treatment terms given random effects
+lrt_treatment_mixed <- anova(
+  M2,
+  M1
+)
+
+# Treatment terms without random effects
+lrt_treatment_fixed <- anova(
+  M4,
+  M3
+)
+
+# Random effects given treatment terms
+lrt_random_treatment <- anova(
+  M3,
+  M1
+)
+
+# Random effects without treatment terms
+lrt_random_no_treatment <- anova(
+  M4,
+  M2
+)
+
+print(lrt_treatment_mixed)
+print(lrt_treatment_fixed)
+print(lrt_random_treatment)
+print(lrt_random_no_treatment)
+
+
+# ======================================================================
+# RANDOM-EFFECT INFERENCE
+# ======================================================================
+
+# ----------------------------------------------------------------------
+# 11. BellMM random effects and confidence intervals
+# ----------------------------------------------------------------------
+
+VC <- VarCorr(M1)$cond$id
+
+sd_re <- attr(
+  VC,
+  "stddev"
+)
+
+cor_re <- attr(
+  VC,
+  "correlation"
+)
+
+print(sd_re)
+print(cor_re)
+
+
+ci_re <- confint(
+  M1,
+  parm = "theta_",
+  level = 0.95,
+  method = "wald"
+)
+
+print(ci_re)
+
+
+ci_re_df <- as.data.frame(ci_re)
+
+ci_re_df$Parameter <- rownames(ci_re_df)
+rownames(ci_re_df) <- NULL
+
+
+random_effect_table <- ci_re_df %>%
+  transmute(
+    
+    Parameter = case_when(
+      
+      grepl(
+        "Std.Dev.*Intercept",
+        Parameter
+      ) ~ "SD(Intercept)",
+      
+      grepl(
+        "Std.Dev.*time",
+        Parameter,
+        ignore.case = TRUE
+      ) ~ "SD(Time)",
+      
+      grepl(
+        "Cor",
+        Parameter
+      ) ~ "Corr(Intercept, Time)",
+      
+      TRUE ~ Parameter
+    ),
+    
+    Estimate = round(
+      Estimate,
+      4
+    ),
+    
+    `95% CI` = sprintf(
+      "[%.4f, %.4f]",
+      `2.5 %`,
+      `97.5 %`
+    )
+  )
+
+
+print(random_effect_table)
+
+
+write.csv(
+  random_effect_table,
+  "results/bolus_bell_random_effect_CI.csv",
+  row.names = FALSE
+)
+
+
+# ======================================================================
+# RANDOMIZED QUANTILE / DUNN--SMYTH RESIDUAL DIAGNOSTICS
 #
-# Consul--Famoye type parameterization:
+# Native glmmTMB Dunn--Smyth residuals are used whenever available.
+# For older glmmTMB versions without Bell/genpois residual support,
+# standalone fallback implementations are provided.
+#
+# Related glmmTMB development:
+# https://github.com/glmmTMB/glmmTMB/pull/1282
+# ======================================================================
+
+
+# ----------------------------------------------------------------------
+# 12. Utility
+# ----------------------------------------------------------------------
+
+clip_prob <- function(p, eps = 1e-10) {
+  pmin(
+    pmax(p, eps),
+    1 - eps
+  )
+}
+
+
+# ----------------------------------------------------------------------
+# 13. Standalone generalized Poisson PMF
+#
+# Parameterization:
 #
 # P(Y = y) =
-#   lambda1 * (lambda1 + lambda2 * y)^(y - 1)
-#   * exp(-(lambda1 + lambda2 * y)) / y!
+# lambda1 * (lambda1 + lambda2*y)^(y-1) *
+# exp[-(lambda1 + lambda2*y)] / y!
 #
-# Here we enforce the usual safe parameter region:
-#   lambda1 > 0
-#   -1 < lambda2 < 1
-#
-# If lambda2 is outside this range, NA is returned.
-# This is deliberate: for Dunn--Smyth residuals we do not want
-# to compute residuals from a clamped or modified distribution.
-# ------------------------------------------------------------
+# Support:
+# y = 0, 1, 2, ...
+# lambda1 > 0
+# lambda1 + lambda2*y > 0
+# ----------------------------------------------------------------------
 
-dgenpois_custom <- function(x, lambda1, lambda2, log = FALSE,
-                            check_range = TRUE, tol = 1e-12) {
+dgenpois_custom <- function(
+    x,
+    lambda1,
+    lambda2,
+    log = FALSE
+) {
   
-  n <- max(length(x), length(lambda1), length(lambda2))
+  n <- max(
+    length(x),
+    length(lambda1),
+    length(lambda2)
+  )
+  
   x <- rep_len(x, n)
   lambda1 <- rep_len(lambda1, n)
   lambda2 <- rep_len(lambda2, n)
@@ -70,24 +600,27 @@ dgenpois_custom <- function(x, lambda1, lambda2, log = FALSE,
   out <- rep(NA_real_, n)
   
   for (j in seq_len(n)) {
+    
     xx <- x[j]
     l1 <- lambda1[j]
     l2 <- lambda2[j]
     
     # x must be a nonnegative integer
-    if (!is.finite(xx) || xx < 0 || xx != floor(xx)) {
+    if (
+      !is.finite(xx) ||
+      xx < 0 ||
+      xx != floor(xx)
+    ) {
       out[j] <- if (log) -Inf else 0
       next
     }
     
     # Parameter validity
-    if (!is.finite(l1) || l1 <= 0 || !is.finite(l2)) {
-      out[j] <- NA_real_
-      next
-    }
-    
-    # Usual generalized Poisson parameter range
-    if (check_range && !valid_genpois_par(l1, l2, tol = tol)) {
+    if (
+      !is.finite(l1) ||
+      l1 <= 0 ||
+      !is.finite(l2)
+    ) {
       out[j] <- NA_real_
       next
     }
@@ -95,18 +628,33 @@ dgenpois_custom <- function(x, lambda1, lambda2, log = FALSE,
     term <- l1 + xx * l2
     
     # Support condition
-    if (!is.finite(term) || term <= 0) {
+    if (
+      !is.finite(term) ||
+      term <= 0
+    ) {
       out[j] <- if (log) -Inf else 0
       next
     }
     
-    logpmf <- log(l1) + (xx - 1) * log(term) - term - lgamma(xx + 1)
+    logpmf <-
+      log(l1) +
+      (xx - 1) * log(term) -
+      term -
+      lgamma(xx + 1)
     
     if (log) {
+      
       out[j] <- logpmf
+      
     } else {
+      
       val <- exp(logpmf)
-      out[j] <- ifelse(is.finite(val), val, 0)
+      
+      out[j] <- ifelse(
+        is.finite(val),
+        val,
+        0
+      )
     }
   }
   
@@ -114,34 +662,47 @@ dgenpois_custom <- function(x, lambda1, lambda2, log = FALSE,
 }
 
 
-pgenpois_custom <- function(q, lambda1, lambda2,
-                            check_range = TRUE,
-                            tol = 1e-12,
-                            warn = TRUE) {
+# ----------------------------------------------------------------------
+# 14. Standalone generalized Poisson CDF
+# ----------------------------------------------------------------------
+
+pgenpois_custom <- function(
+    q,
+    lambda1,
+    lambda2
+) {
   
-  n <- max(length(q), length(lambda1), length(lambda2))
+  n <- max(
+    length(q),
+    length(lambda1),
+    length(lambda2)
+  )
+  
   q <- rep_len(q, n)
   lambda1 <- rep_len(lambda1, n)
   lambda2 <- rep_len(lambda2, n)
   
-  out <- rep(NA_real_, n)
+  out <- numeric(n)
   
   for (j in seq_len(n)) {
+    
     qq <- floor(q[j])
     l1 <- lambda1[j]
     l2 <- lambda2[j]
     
-    if (!is.finite(qq) || qq < 0) {
+    if (
+      !is.finite(qq) ||
+      qq < 0
+    ) {
       out[j] <- 0
       next
     }
     
-    if (!is.finite(l1) || l1 <= 0 || !is.finite(l2)) {
-      out[j] <- NA_real_
-      next
-    }
-    
-    if (check_range && !valid_genpois_par(l1, l2, tol = tol)) {
+    if (
+      !is.finite(l1) ||
+      l1 <= 0 ||
+      !is.finite(l2)
+    ) {
       out[j] <- NA_real_
       next
     }
@@ -149,345 +710,840 @@ pgenpois_custom <- function(q, lambda1, lambda2,
     xs <- 0:qq
     
     probs <- dgenpois_custom(
-      x = xs,
-      lambda1 = l1,
-      lambda2 = l2,
-      log = FALSE,
-      check_range = check_range,
-      tol = tol
+      xs,
+      l1,
+      l2,
+      log = FALSE
     )
     
-    if (anyNA(probs)) {
-      out[j] <- NA_real_
-      next
-    }
+    s <- sum(
+      probs,
+      na.rm = TRUE
+    )
     
-    s <- sum(probs)
-    
-    # Numerical safeguard only, not theoretical clamping of parameters
-    out[j] <- min(max(s, 0), 1)
-  }
-  
-  if (warn && anyNA(out)) {
-    warning(
-      "Some generalized Poisson CDF values are NA because ",
-      "lambda1/lambda2 are outside the supported parameter range."
+    out[j] <- min(
+      max(s, 0),
+      1
     )
   }
   
   out
 }
 
-# ------------------------------------------------------------
-# Generalized Poisson RQR
+
+# ----------------------------------------------------------------------
+# 15. Fallback generalized Poisson RQR
 #
-# glmmTMB genpois:
-#   sigma(model) = phi^2
-#   phi = sqrt(phi_sq)
-#   alpha = 1 - 1/phi
+# Under the parameterization used in the original implementation:
 #
-# Mapping to generalized Poisson parameterization above:
-#   lambda2 = alpha
-#   lambda1 = mu * (1 - alpha)
-# ------------------------------------------------------------
-rqr_gp <- function(y, mu, phi_sq, seed = NULL) {
-  if (!is.null(seed)) set.seed(seed)
+# phi_sq = sigma(model)
+# phi     = sqrt(phi_sq)
+# alpha   = 1 - 1/phi
+#
+# lambda1 = mu * (1 - alpha)
+# lambda2 = alpha
+# ----------------------------------------------------------------------
+
+rqr_gp_fallback <- function(
+    y,
+    mu,
+    phi_sq,
+    seed = 100
+) {
   
-  stopifnot(length(y) == length(mu))
+  stopifnot(
+    length(y) == length(mu)
+  )
   
-  if (length(phi_sq) != 1 || !is.finite(phi_sq) || phi_sq <= 0) {
-    stop("phi_sq must be a finite positive scalar.")
+  if (
+    length(phi_sq) != 1 ||
+    !is.finite(phi_sq) ||
+    phi_sq <= 0
+  ) {
+    stop(
+      "phi_sq must be a finite positive scalar."
+    )
   }
+  
+  set.seed(seed)
   
   phi <- sqrt(phi_sq)
   
-  
-  # mild clipping for numerical stability
- 
   alpha_raw <- 1 - 1 / phi
   
-  alpha <- pmin(pmax(alpha_raw, -0.99), 0.999)
+  # Numerical safeguard used in the original implementation
+  alpha <- pmin(
+    pmax(alpha_raw, -0.99),
+    0.999
+  )
   
-  if (any(abs(alpha - alpha_raw) > .Machine$double.eps)) {
-    warning("Some alpha values were clipped for numerical stability in the GP CDF/PMF computation.")
+  if (
+    abs(alpha - alpha_raw) >
+    .Machine$double.eps
+  ) {
+    warning(
+      paste(
+        "The generalized Poisson alpha parameter",
+        "was clipped for numerical stability."
+      )
+    )
   }
+  
   lambda1 <- mu * (1 - alpha)
   lambda2 <- alpha
   
-  lambda1 <- pmax(lambda1, 1e-10)
-  lambda2 <- pmin(pmax(lambda2, -0.99), 0.999)
+  lambda1 <- pmax(
+    lambda1,
+    1e-10
+  )
   
-  lower <- pgenpois_custom(y - 1, lambda1, lambda2)
-  mass  <- dgenpois_custom(y,     lambda1, lambda2)
+  lower <- pgenpois_custom(
+    y - 1,
+    lambda1,
+    lambda2
+  )
   
-  lower[!is.finite(lower)] <- NA_real_
-  mass[!is.finite(mass)]   <- NA_real_
-  
-  u <- runif(length(y))
-  pval <- lower + mass * u
-  
-  bad <- !is.finite(pval) | is.na(pval)
-  
-  if (any(bad)) {
-    upper <- pgenpois_custom(y[bad], lambda1[bad], lambda2[bad])
-    pval[bad] <- (lower[bad] + upper) / 2
-  }
-  
-  qnorm(clip_prob(pval))
-}
-
-# ------------------------------------------------------------
-# Bell RQR
-#
-# bellreg uses parameter theta = W(mu)
-# ------------------------------------------------------------
-rqr_bell <- function(y, mu, seed = NULL) {
-  if (!is.null(seed)) set.seed(seed)
-  
-  stopifnot(length(y) == length(mu))
-  
-  theta <- LambertW::W(mu)
-  
-  lower <- mapply(function(yy, th) {
-    if (yy - 1 < 0) return(0)
-    val <- suppressWarnings(bellreg::pbell(yy - 1, th))
-    if (!is.finite(val)) NA_real_ else val
-  }, y, theta)
-  
-  mass <- mapply(function(yy, th) {
-    val <- suppressWarnings(bellreg::dbell(yy, th))
-    if (!is.finite(val)) NA_real_ else val
-  }, y, theta)
+  mass <- dgenpois_custom(
+    y,
+    lambda1,
+    lambda2
+  )
   
   u <- runif(length(y))
+  
   pval <- lower + mass * u
   
-  bad <- !is.finite(pval) | is.na(pval)
+  # Fallback for possible numerical problems
+  bad <- !is.finite(pval)
   
   if (any(bad)) {
-    upper <- mapply(function(yy, th) {
-      val <- suppressWarnings(bellreg::pbell(yy, th))
-      if (!is.finite(val)) NA_real_ else val
-    }, y[bad], theta[bad])
     
-    pval[bad] <- (lower[bad] + upper) / 2
+    upper <- pgenpois_custom(
+      y[bad],
+      lambda1[bad],
+      rep(lambda2, sum(bad))
+    )
+    
+    midpoint <- upper - 0.5 * mass[bad]
+    
+    pval[bad] <- midpoint
   }
   
-  qnorm(clip_prob(pval))
+  qnorm(
+    clip_prob(pval)
+  )
 }
 
-# ============================================================
-# Data and model fitting
-# ============================================================
-set.seed(101)
 
-data("bolus", package = "cold")
-y <- bolus$y
+# ----------------------------------------------------------------------
+# 16. Fallback Bell RQR
+#
+# Bell mean parameterization:
+# theta = W_0(mu)
+#
+# bellreg and LambertW are required only if native glmmTMB
+# Bell Dunn--Smyth residuals are unavailable.
+# ----------------------------------------------------------------------
 
-poi_model <- glmmTMB(
-  y ~ group * time + (1 + time | id),
-  data = bolus,
-  family = poisson()
+rqr_bell_fallback <- function(
+    y,
+    mu,
+    seed = 100
+) {
+  
+  if (!requireNamespace(
+    "bellreg",
+    quietly = TRUE
+  )) {
+    stop(
+      paste(
+        "Package 'bellreg' is required",
+        "for the fallback Bell RQR."
+      )
+    )
+  }
+  
+  if (!requireNamespace(
+    "LambertW",
+    quietly = TRUE
+  )) {
+    stop(
+      paste(
+        "Package 'LambertW' is required",
+        "for the fallback Bell RQR."
+      )
+    )
+  }
+  
+  stopifnot(
+    length(y) == length(mu)
+  )
+  
+  set.seed(seed)
+  
+  theta <- as.numeric(
+    LambertW::W(mu)
+  )
+  
+  lower <- mapply(
+    function(yy, th) {
+      
+      if (yy == 0) {
+        return(0)
+      }
+      
+      val <- suppressWarnings(
+        bellreg::pbell(
+          yy - 1,
+          th
+        )
+      )
+      
+      if (is.finite(val)) {
+        val
+      } else {
+        NA_real_
+      }
+    },
+    y,
+    theta
+  )
+  
+  mass <- mapply(
+    function(yy, th) {
+      
+      val <- suppressWarnings(
+        bellreg::dbell(
+          yy,
+          th
+        )
+      )
+      
+      if (is.finite(val)) {
+        val
+      } else {
+        NA_real_
+      }
+    },
+    y,
+    theta
+  )
+  
+  u <- runif(length(y))
+  
+  pval <- lower + mass * u
+  
+  bad <- !is.finite(pval)
+  
+  if (any(bad)) {
+    
+    upper <- mapply(
+      function(yy, th) {
+        
+        val <- suppressWarnings(
+          bellreg::pbell(
+            yy,
+            th
+          )
+        )
+        
+        if (is.finite(val)) {
+          val
+        } else {
+          NA_real_
+        }
+      },
+      y[bad],
+      theta[bad]
+    )
+    
+    midpoint <- upper - 0.5 * mass[bad]
+    
+    pval[bad] <- midpoint
+  }
+  
+  qnorm(
+    clip_prob(pval)
+  )
+}
+
+
+# ======================================================================
+# RESIDUAL EXTRACTION
+# ======================================================================
+
+# ----------------------------------------------------------------------
+# 17. Dunn--Smyth residual extractor
+#
+# Native glmmTMB implementation is used first.
+# BellMM/GPMM fall back to the standalone functions only when
+# native support is unavailable.
+#
+# re.form = NULL : fitted random effects included
+# re.form = NA   : random effects set to zero
+# ----------------------------------------------------------------------
+
+get_ds_residuals <- function(
+    fit,
+    model_family,
+    re.form = NULL,
+    seed = 100
+) {
+  
+  set.seed(seed)
+  
+  native_result <- tryCatch(
+    residuals(
+      fit,
+      type = "dunn-smyth",
+      re.form = re.form
+    ),
+    error = function(e) NULL
+  )
+  
+  if (!is.null(native_result)) {
+    
+    native_result <- as.numeric(
+      native_result
+    )
+    
+    if (
+      length(native_result) > 0 &&
+      any(is.finite(native_result))
+    ) {
+      return(native_result)
+    }
+  }
+  
+  
+  # ------------------------------------------------------------
+  # Native residual support unavailable
+  # ------------------------------------------------------------
+  
+  y <- model.response(
+    model.frame(fit)
+  )
+  
+  mu <- predict(
+    fit,
+    type = "response",
+    re.form = re.form
+  )
+  
+  
+  if (identical(
+    model_family,
+    "BellMM"
+  )) {
+    
+    message(
+      "Native BellMM Dunn-Smyth residuals unavailable; using fallback."
+    )
+    
+    return(
+      rqr_bell_fallback(
+        y = y,
+        mu = mu,
+        seed = seed
+      )
+    )
+  }
+  
+  
+  if (identical(
+    model_family,
+    "GPMM"
+  )) {
+    
+    message(
+      "Native GPMM Dunn-Smyth residuals unavailable; using fallback."
+    )
+    
+    return(
+      rqr_gp_fallback(
+        y = y,
+        mu = mu,
+        phi_sq = sigma(fit),
+        seed = seed
+      )
+    )
+  }
+  
+  
+  stop(
+    paste(
+      "Dunn-Smyth residual computation failed for",
+      model_family
+    )
+  )
+}
+
+
+# ----------------------------------------------------------------------
+# 18. Conditional residuals
+#
+# Estimated subject-specific random effects are included.
+# ----------------------------------------------------------------------
+
+rqr_pois_cond <- get_ds_residuals(
+  fit_pois_mm,
+  "PoissonMM",
+  re.form = NULL,
+  seed = 100
 )
 
-nb1_model <- glmmTMB(
-  y ~ group * time + (1 + time | id),
-  data = bolus,
-  family = nbinom1()
+rqr_nb1_cond <- get_ds_residuals(
+  fit_nb1_mm,
+  "NB1MM",
+  re.form = NULL,
+  seed = 100
 )
 
-nb2_model <- glmmTMB(
-  y ~ group * time + (1 + time | id),
-  data = bolus,
-  family = nbinom2()
+rqr_nb2_cond <- get_ds_residuals(
+  fit_nb2_mm,
+  "NB2MM",
+  re.form = NULL,
+  seed = 100
 )
 
-bell_model <- glmmTMB(
-  y ~ group * time + (1 + time | id),
-  data = bolus,
-  family = glmmTMB::bell()
+rqr_gp_cond <- get_ds_residuals(
+  fit_gp_mm,
+  "GPMM",
+  re.form = NULL,
+  seed = 100
 )
 
-gp_model <- glmmTMB(
-  y ~ group * time + (1 + time | id),
-  data = bolus,
-  family = genpois()
+rqr_bell_cond <- get_ds_residuals(
+  fit_bell_mm,
+  "BellMM",
+  re.form = NULL,
+  seed = 100
 )
 
-# ============================================================
-# Conditional / marginal means
-# ============================================================
-# conditional means (includes random effects)
-mu_bell_c <- fitted(bell_model)
-mu_gp_c   <- fitted(gp_model)
 
-# marginal / population-level means (re.form = NA)
-mu_bell_m <- predict(bell_model, re.form = NA, type = "response")
-mu_gp_m   <- predict(gp_model,   re.form = NA, type = "response")
+# ----------------------------------------------------------------------
+# 19. Residuals with random effects set to zero
+#
+# IMPORTANT:
+# re.form = NA does not integrate over the random-effects distribution.
+# Therefore these residuals are labelled "RE = 0", rather than
+# "marginal" or "unconditional".
+# ----------------------------------------------------------------------
 
-# glmmTMB generalized Poisson dispersion
-phi_sq_gp <- sigma(gp_model)
+rqr_pois_re0 <- get_ds_residuals(
+  fit_pois_mm,
+  "PoissonMM",
+  re.form = NA,
+  seed = 100
+)
 
-# ============================================================
-# Built-in Dunn–Smyth residuals from glmmTMB
-# ============================================================
-rqr_poi_cond <- residuals(poi_model, type = "dunn-smyth", re.form = NULL)
-rqr_nb1_cond <- residuals(nb1_model, type = "dunn-smyth", re.form = NULL)
-rqr_nb2_cond <- residuals(nb2_model, type = "dunn-smyth", re.form = NULL)
+rqr_nb1_re0 <- get_ds_residuals(
+  fit_nb1_mm,
+  "NB1MM",
+  re.form = NA,
+  seed = 100
+)
 
-rqr_poi_uncond <- residuals(poi_model, type = "dunn-smyth", re.form = NA)
-rqr_nb1_uncond <- residuals(nb1_model, type = "dunn-smyth", re.form = NA)
-rqr_nb2_uncond <- residuals(nb2_model, type = "dunn-smyth", re.form = NA)
+rqr_nb2_re0 <- get_ds_residuals(
+  fit_nb2_mm,
+  "NB2MM",
+  re.form = NA,
+  seed = 100
+)
 
-# ============================================================
-# Custom residuals for GP and Bell
-# ============================================================
-rqr_gp_cond   <- rqr_gp(y, mu_gp_c, phi_sq_gp, seed = 100)
-rqr_gp_uncond <- rqr_gp(y, mu_gp_m, phi_sq_gp, seed = 100)
+rqr_gp_re0 <- get_ds_residuals(
+  fit_gp_mm,
+  "GPMM",
+  re.form = NA,
+  seed = 100
+)
 
-rqr_bell_cond   <- rqr_bell(y, mu_bell_c, seed = 100)
-rqr_bell_uncond <- rqr_bell(y, mu_bell_m, seed = 100)
+rqr_bell_re0 <- get_ds_residuals(
+  fit_bell_mm,
+  "BellMM",
+  re.form = NA,
+  seed = 100
+)
 
-# ============================================================
-# Combined residual data frame
-# ============================================================
+
+# ----------------------------------------------------------------------
+# 20. Residual checks
+# ----------------------------------------------------------------------
+
+rqr_check <- data.frame(
+  Model = c(
+    "PoissonMM",
+    "NB1MM",
+    "NB2MM",
+    "GPMM",
+    "BellMM"
+  ),
+  
+  N = c(
+    length(rqr_pois_cond),
+    length(rqr_nb1_cond),
+    length(rqr_nb2_cond),
+    length(rqr_gp_cond),
+    length(rqr_bell_cond)
+  ),
+  
+  Nonfinite = c(
+    sum(!is.finite(rqr_pois_cond)),
+    sum(!is.finite(rqr_nb1_cond)),
+    sum(!is.finite(rqr_nb2_cond)),
+    sum(!is.finite(rqr_gp_cond)),
+    sum(!is.finite(rqr_bell_cond))
+  )
+)
+
+print(rqr_check)
+
+
+# ----------------------------------------------------------------------
+# 21. Combined residual data frame
+# ----------------------------------------------------------------------
+
 rqr_df <- bind_rows(
-  data.frame(Model = "Poisson", Type = "Conditional",   RQR = rqr_poi_cond),
-  data.frame(Model = "Poisson", Type = "Unconditional", RQR = rqr_poi_uncond),
-  data.frame(Model = "NB1",     Type = "Conditional",   RQR = rqr_nb1_cond),
-  data.frame(Model = "NB1",     Type = "Unconditional", RQR = rqr_nb1_uncond),
-  data.frame(Model = "NB2",     Type = "Conditional",   RQR = rqr_nb2_cond),
-  data.frame(Model = "NB2",     Type = "Unconditional", RQR = rqr_nb2_uncond),
-  data.frame(Model = "BellMM",  Type = "Conditional",   RQR = rqr_bell_cond),
-  data.frame(Model = "BellMM",  Type = "Unconditional", RQR = rqr_bell_uncond),
-  data.frame(Model = "GenPois", Type = "Conditional",   RQR = rqr_gp_cond),
-  data.frame(Model = "GenPois", Type = "Unconditional", RQR = rqr_gp_uncond)
+  
+  data.frame(
+    Model = "PoissonMM",
+    Type = "Conditional",
+    RQR = rqr_pois_cond
+  ),
+  
+  data.frame(
+    Model = "PoissonMM",
+    Type = "RE = 0",
+    RQR = rqr_pois_re0
+  ),
+  
+  data.frame(
+    Model = "NB1MM",
+    Type = "Conditional",
+    RQR = rqr_nb1_cond
+  ),
+  
+  data.frame(
+    Model = "NB1MM",
+    Type = "RE = 0",
+    RQR = rqr_nb1_re0
+  ),
+  
+  data.frame(
+    Model = "NB2MM",
+    Type = "Conditional",
+    RQR = rqr_nb2_cond
+  ),
+  
+  data.frame(
+    Model = "NB2MM",
+    Type = "RE = 0",
+    RQR = rqr_nb2_re0
+  ),
+  
+  data.frame(
+    Model = "GPMM",
+    Type = "Conditional",
+    RQR = rqr_gp_cond
+  ),
+  
+  data.frame(
+    Model = "GPMM",
+    Type = "RE = 0",
+    RQR = rqr_gp_re0
+  ),
+  
+  data.frame(
+    Model = "BellMM",
+    Type = "Conditional",
+    RQR = rqr_bell_cond
+  ),
+  
+  data.frame(
+    Model = "BellMM",
+    Type = "RE = 0",
+    RQR = rqr_bell_re0
+  )
 )
 
-# ============================================================
-# Summary table
-# ============================================================
-summary_table <- rqr_df %>%
-  group_by(Model, Type) %>%
+
+# Keep the same visual model ordering as the earlier worm plot,
+# while using the manuscript model abbreviations.
+
+rqr_df$Model <- factor(
+  rqr_df$Model,
+  levels = c(
+    "BellMM",
+    "GPMM",
+    "NB1MM",
+    "NB2MM",
+    "PoissonMM"
+  )
+)
+
+rqr_df$Type <- factor(
+  rqr_df$Type,
+  levels = c(
+    "Conditional",
+    "RE = 0"
+  )
+)
+
+
+# ----------------------------------------------------------------------
+# 22. Residual summary
+# ----------------------------------------------------------------------
+
+rqr_summary <- rqr_df %>%
+  group_by(
+    Model,
+    Type
+  ) %>%
   summarise(
-    RQR_mean  = mean(RQR, na.rm = TRUE),
-    RQR_sd    = sd(RQR, na.rm = TRUE),
-    Shapiro_p = tryCatch(shapiro.test(RQR)$p.value, error = function(e) NA_real_),
+    N = sum(is.finite(RQR)),
+    Mean = mean(
+      RQR,
+      na.rm = TRUE
+    ),
+    SD = sd(
+      RQR,
+      na.rm = TRUE
+    ),
     .groups = "drop"
   )
 
-print(summary_table)
+print(rqr_summary)
 
-# ============================================================
-# Model comparison
-# ============================================================
-model_comparison <- data.frame(
-  Model  = c("Poisson", "NB1", "NB2", "BellMM", "Gen. Poisson"),
-  AIC    = c(AIC(poi_model), AIC(nb1_model), AIC(nb2_model), AIC(bell_model), AIC(gp_model)),
-  BIC    = c(BIC(poi_model), BIC(nb1_model), BIC(nb2_model), BIC(bell_model), BIC(gp_model)),
-  LogLik = c(logLik(poi_model), logLik(nb1_model), logLik(nb2_model), logLik(bell_model), logLik(gp_model))
+
+dir.create(
+  "results",
+  showWarnings = FALSE,
+  recursive = TRUE
 )
 
-print(model_comparison)
+write.csv(
+  rqr_summary,
+  "results/bolus_RQR_summary.csv",
+  row.names = FALSE
+)
 
-# ============================================================
-# Histogram + QQ plot
-# ============================================================
-p_hist <- ggplot(rqr_df, aes(x = RQR, fill = Type)) +
-  geom_histogram(
-    aes(y = after_stat(density)),
-    bins = 30,
-    alpha = 0.6,
-    color = "black"
+write.csv(
+  rqr_df,
+  "results/bolus_RQR_values.csv",
+  row.names = FALSE
+)
+
+
+# ======================================================================
+# Q--Q PLOTS
+# ======================================================================
+
+# ----------------------------------------------------------------------
+# 23. Q--Q plots
+# ----------------------------------------------------------------------
+
+p_qq <- ggplot(
+  rqr_df,
+  aes(sample = RQR)
+) +
+  stat_qq(
+    size = 0.8,
+    alpha = 0.65
   ) +
-  geom_density(alpha = 0.3, linewidth = 0.8) +
-  facet_grid(Model ~ Type) +
+  stat_qq_line(
+    linetype = "dashed",
+    linewidth = 0.6
+  ) +
+  facet_grid(
+    Model ~ Type,
+    scales = "free_y"
+  ) +
   labs(
-    title = "RQR / Dunn–Smyth Residuals — Histogram + Density",
-    x = "Residual",
-    y = "Density"
+    title = "Q--Q Plots of RQR / Dunn--Smyth Residuals",
+    x = "Theoretical normal quantiles",
+    y = "Sample quantiles"
   ) +
-  theme_minimal(base_size = 12)
-
-p_qq <- ggplot(rqr_df, aes(sample = RQR, color = Type)) +
-  stat_qq(size = 1, alpha = 0.7) +
-  stat_qq_line(linetype = "dashed", color = "black") +
-  facet_grid(Model ~ Type) +
-  labs(
-    title = "RQR / Dunn–Smyth Residuals — Q–Q Plots",
-    x = "Theoretical Quantiles",
-    y = "Sample Quantiles"
+  theme_minimal(
+    base_size = 11
   ) +
-  theme_minimal(base_size = 12)
-
-(p_hist | p_qq) +
-  plot_annotation(
-    title = "Conditional vs Unconditional RQR / Dunn–Smyth Residuals\n(BellMM, Poisson, NB1, NB2, GenPois Models)"
+  theme(
+    panel.grid.minor = element_blank(),
+    strip.text = element_text(
+      face = "bold"
+    )
   )
 
+print(p_qq)
 
-# ============================================================
-# Worm plot helpers
-# ============================================================
+
+ggsave(
+  filename = "bolus_RQR_QQ.pdf",
+  plot = p_qq,
+  width = 8.5,
+  height = 9
+)
+
+
+# ======================================================================
+# WORM PLOT
+# ======================================================================
+
+# ----------------------------------------------------------------------
+# 24. Construct detrended Q--Q quantities
+# ----------------------------------------------------------------------
 
 worm_data <- function(r) {
-  r <- r[is.finite(r)]
-  n <- length(r)
-  if (n < 5) return(NULL)
   
-  obs <- sort(r)
-  theo <- qnorm(ppoints(n))
-  diff <- obs - theo
+  r <- r[
+    is.finite(r)
+  ]
+  
+  n <- length(r)
+  
+  if (n < 5) {
+    return(NULL)
+  }
+  
+  observed <- sort(r)
+  
+  theoretical <- qnorm(
+    ppoints(n)
+  )
   
   data.frame(
-    theo = theo,
-    obs  = obs,
-    diff = diff
+    theoretical = theoretical,
+    difference = observed - theoretical
   )
 }
 
-plot_worm <- function(df, title = "Worm Plot") {
-  ggplot(df, aes(x = theo, y = diff)) +
-    geom_point(alpha = 0.6, size = 1.2) +
-    geom_smooth(se = FALSE, method = "loess", formula = y ~ x, linewidth = 0.8) +
-    geom_hline(yintercept = 0, linetype = "dashed") +
-    labs(
-      title = title,
-      x = "Theoretical normal quantiles",
-      y = "Observed - theoretical"
-    ) +
-    theme_minimal(base_size = 12)
-}
 
 worm_df <- rqr_df %>%
-  group_by(Model, Type) %>%
-  group_modify(~ {
-    out <- worm_data(.x$RQR)
-    if (is.null(out)) return(data.frame())
-    out
-  }) %>%
+  group_by(
+    Model,
+    Type
+  ) %>%
+  group_modify(
+    ~ {
+      
+      out <- worm_data(
+        .x$RQR
+      )
+      
+      if (is.null(out)) {
+        return(data.frame())
+      }
+      
+      out
+    }
+  ) %>%
   ungroup()
 
 
+# ----------------------------------------------------------------------
+# 25. Worm plot
+#
+# IMPORTANT:
+# This intentionally retains the layout of the earlier figure:
+#
+#   rows    = model
+#   columns = Conditional / RE = 0
+#   free y scales by panel
+#
+# This is the figure saved as worm.pdf.
+# ----------------------------------------------------------------------
 
-
-
-
-
-p_worm <- ggplot(worm_df, aes(x = theo, y = diff)) +
-  geom_point(alpha = 0.45, size = 0.9) +
-  geom_smooth(se = FALSE, method = "loess", formula = y ~ x, linewidth = 0.8) +
-  geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.5) +
-  facet_grid(Model ~ Type, scales = "free_y") +
+p_worm <- ggplot(
+  worm_df,
+  aes(
+    x = theoretical,
+    y = difference
+  )
+) +
+  geom_point(
+    alpha = 0.45,
+    size = 0.9
+  ) +
+  geom_smooth(
+    method = "loess",
+    formula = y ~ x,
+    se = FALSE,
+    linewidth = 0.8
+  ) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    linewidth = 0.5
+  ) +
+  facet_grid(
+    Model ~ Type,
+    scales = "free_y"
+  ) +
   labs(
-    title = "Worm Plots of RQR / Dunn–Smyth Residuals",
+    title = "Worm Plots of RQR / Dunn--Smyth Residuals",
     x = "Theoretical normal quantiles",
     y = "Observed - theoretical"
   ) +
-  theme_minimal(base_size = 12) +
+  theme_minimal(
+    base_size = 11
+  ) +
   theme(
     panel.grid.minor = element_blank(),
-    strip.text = element_text(face = "bold")
+    strip.text = element_text(
+      face = "bold"
+    )
   )
 
-p_worm
+
+print(p_worm)
+
+
+# ----------------------------------------------------------------------
+# 26. Save the manuscript worm plot
+# ----------------------------------------------------------------------
+
+ggsave(
+  filename = "worm.pdf",
+  plot = p_worm,
+  width = 8.5,
+  height = 8.5,
+  device = cairo_pdf
+)
+
+
+# Optional high-resolution preview
+ggsave(
+  filename = "worm.png",
+  plot = p_worm,
+  width = 8.5,
+  height = 8.5,
+  dpi = 300
+)
+
+
+# ======================================================================
+# REPRODUCIBILITY
+# ======================================================================
+
+# ----------------------------------------------------------------------
+# 27. Session information
+# ----------------------------------------------------------------------
+
+capture.output(
+  sessionInfo(),
+  file = "results/sessionInfo_bolus.txt"
+)
+
+sessionInfo()
+
+
+# ======================================================================
+# 29. Reproducibility information
+# ======================================================================
+
+capture.output(
+  sessionInfo(),
+  file =
+    "results/sessionInfo_bolus.txt"
+)
+
+sessionInfo()
