@@ -1,5 +1,8 @@
 # ======================================================================
-# Bolus application: model fitting, inference, and RQR diagnostics
+# Bolus clinical application -- BellMM manuscript, R2 revision
+# Reproducible analysis: five mixed count models, Bell M1--M4, AE-10,
+# numerical diagnostics, delta-method confidence intervals and RQR plots.
+# Source: github_R1.R; R2 modifications include AE-requested M3 coefficients.
 #
 # Models:
 #   PoissonMM, NB1MM, NB2MM, GPMM, BellMM
@@ -13,17 +16,29 @@
 #   3. Fixed-effect comparison
 #   4. AIC/BIC/log-likelihood comparison
 #   5. Four Bell specifications (M1--M4) and likelihood-ratio tests
-#   6. BellMM random-effect confidence intervals
-#   7. Dunn--Smyth / randomized quantile residuals
-#   8. Q--Q plots, histograms, and worm plots
+#   6. AE Comment 10: M3 group and interaction estimates, SE, Wald p
+#   7. BellMM random-effect 95% Wald (delta-method) intervals
+#   8. Dunn--Smyth / randomized quantile residuals
+#   9. Q--Q plots and worm plots
 #
 # Dunn--Smyth residuals:
 #   Native glmmTMB support is used when available.
 #   For glmmTMB versions without native Bell/genpois support,
 #   standalone fallback routines are used.
 #
-# Bell/genpois Dunn--Smyth support in the development version:
+# Native Bell/genpois Dunn--Smyth support in newer glmmTMB versions:
 # https://github.com/glmmTMB/glmmTMB/pull/1282
+# If unavailable, original documented fallbacks are used.
+#
+# IMPORTANT:
+#   This is the empirical bolus APPLICATION script, not simulations 3.1/3.2.
+#   It retains the original application model formulas and optimizer settings.
+#   Do not apply the simulation restart/selection protocol to these fits
+#   without rechecking all published Bolus numerical tables.
+#
+# Execute from the repository root with source('bolus_application_R2_full.R').
+# All paths are relative: results/ and figures/. Outputs are not precomputed.
+# Code reviewed structurally; a live R/glmmTMB execution test is required.
 # ======================================================================
 
 
@@ -31,13 +46,21 @@
 # 1. Packages
 # ----------------------------------------------------------------------
 
+required_pkgs <- c('glmmTMB', 'cold', 'dplyr',
+                   'ggplot2', 'knitr')
+missing_pkgs <- required_pkgs[!vapply(required_pkgs, requireNamespace,
+                                       logical(1), quietly = TRUE)]
+if (length(missing_pkgs)) stop('Install missing packages: ',
+                               paste(missing_pkgs, collapse = ', '))
+if (!'bell' %in% getNamespaceExports('glmmTMB')) {
+  stop('Your glmmTMB build does not expose bell(). Use a Bell-enabled version.')
+}
+
 suppressPackageStartupMessages({
   library(glmmTMB)
   library(cold)
   library(dplyr)
-  library(tidyr)
   library(ggplot2)
-  library(patchwork)
   library(knitr)
 })
 
@@ -70,7 +93,7 @@ dir.create(
 data("bolus", package = "cold")
 
 bolus_dat <- bolus %>%
-  mutate(
+  dplyr::mutate(
     id = factor(id),
     group = factor(group)
   )
@@ -81,9 +104,16 @@ bolus_dat$group <- relevel(
   ref = "1mg"
 )
 
-str(bolus_dat)
-table(bolus_dat$group)
-nrow(bolus_dat)
+# Basic dataset checks: 65 patients, 12 observations per patient
+stopifnot(all(c('id','group','time','y') %in% names(bolus_dat)),
+          '1mg' %in% levels(bolus_dat$group),
+          is.numeric(bolus_dat$time), all(is.finite(bolus_dat$time)),
+          all(is.finite(bolus_dat$y)), all(bolus_dat$y >= 0),
+          all(bolus_dat$y == floor(bolus_dat$y)))
+cat('Bolus data:', nrow(bolus_dat), 'rows,',
+    nlevels(bolus_dat$id), 'patients; time range:',
+    paste(range(bolus_dat$time), collapse=' to '), '\n')
+print(table(bolus_dat$group))
 
 
 # ----------------------------------------------------------------------
@@ -166,10 +196,18 @@ fit_diagnostics <- data.frame(
     fits_all,
     function(x) isTRUE(x$sdr$pdHess),
     logical(1)
-  )
+  ),
+  max_abs_gradient = vapply(fits_all, function(fit) {
+    tryCatch(max(abs(fit$obj$gr(fit$fit$par))),
+             error = function(e) NA_real_)
+  }, numeric(1))
 )
 
 print(fit_diagnostics)
+if (any(fit_diagnostics$convergence != 0 | !fit_diagnostics$pdHess)) {
+  warning('At least one application fit has an optimizer/Hessian warning; ',
+          'check diagnostics before reporting model-based inference.')
+}
 
 write.csv(
   fit_diagnostics,
@@ -196,7 +234,7 @@ extract_fixed <- function(fit, model_name) {
   rownames(cf) <- NULL
   
   cf %>%
-    transmute(
+    dplyr::transmute(
       Model = model_name,
       term = term,
       Estimate = Estimate,
@@ -207,7 +245,7 @@ extract_fixed <- function(fit, model_name) {
 }
 
 
-fixed_all <- bind_rows(
+fixed_all <- dplyr::bind_rows(
   lapply(
     names(fits_all),
     function(model_name) {
@@ -221,9 +259,9 @@ fixed_all <- bind_rows(
 
 
 fixed_main_long <- fixed_all %>%
-  filter(term != "(Intercept)") %>%
-  mutate(
-    Parameter = case_when(
+  dplyr::filter(term != "(Intercept)") %>%
+  dplyr::mutate(
+    Parameter = dplyr::case_when(
       grepl(":", term) ~ "Group × Time",
       grepl("^group", term) ~ "Group",
       term == "time" ~ "Time",
@@ -239,7 +277,7 @@ fixed_main_long <- fixed_all %>%
       sprintf("%.3f", p)
     )
   ) %>%
-  select(
+  dplyr::select(
     Model,
     Parameter,
     Estimate,
@@ -257,17 +295,17 @@ write.csv(
 )
 
 
-knitr::kable(
-  fixed_main_long,
-  format = "latex",
-  booktabs = TRUE,
-  escape = FALSE,
-  caption = paste0(
-    "Fixed-effect estimates across the competing mixed models ",
-    "for the Bolus data."
-  ),
-  label = "fixed_comparison_bolus"
+# Keep mathematical typography valid when copied into a LaTeX manuscript.
+fixed_latex_data <- fixed_main_long
+fixed_latex_data$Parameter[fixed_latex_data$Parameter == 'Group × Time'] <-
+  'Group $\\times$ Time'
+fixed_latex <- knitr::kable(
+  fixed_latex_data,
+  format = 'latex', booktabs = TRUE, escape = FALSE,
+  caption = 'Fixed-effect estimates across the competing mixed models for the Bolus data.',
+  label = 'fixed_comparison_bolus'
 )
+writeLines(as.character(fixed_latex), 'results/bolus_fixed_effects_table.tex')
 
 
 # ======================================================================
@@ -300,7 +338,7 @@ fit_table <- data.frame(
   )
 ) %>%
   
-  mutate(
+  dplyr::mutate(
     Delta_AIC =
       AIC - min(AIC),
     
@@ -311,11 +349,11 @@ fit_table <- data.frame(
       max(logLik) - logLik
   ) %>%
   
-  arrange(AIC)
+  dplyr::arrange(AIC)
 
 
 fit_table_main <- fit_table %>%
-  transmute(
+  dplyr::transmute(
     Model,
     `Delta AIC` = round(Delta_AIC, 3),
     `Delta BIC` = round(Delta_BIC, 3),
@@ -330,6 +368,8 @@ write.csv(
   "results/bolus_model_fit_comparison.csv",
   row.names = FALSE
 )
+# Full-precision values (before manuscript rounding):
+write.csv(fit_table, 'results/bolus_model_fit_full.csv', row.names = FALSE)
 
 
 # ======================================================================
@@ -374,6 +414,48 @@ bell_four <- list(
   M3 = M3,
   M4 = M4
 )
+
+# ----------------------------------------------------------------------
+# 9a. AE Comment 10 -- *individual* M3 coefficient tests
+# ----------------------------------------------------------------------
+# M3 = Bell regression without random effects.
+# Individual Wald p values must come from summary(M3), NOT from the
+# joint LR test M3 vs M4. The group effect is conditional on time = 0.
+# Files retain the original R2 naming for comparison with the manuscript.
+M3_coefficients <- as.data.frame(summary(M3)$coefficients$cond)
+M3_coefficients$term <- rownames(M3_coefficients)
+rownames(M3_coefficients) <- NULL
+
+expected_terms <- c('(Intercept)', 'group2mg', 'time', 'group2mg:time')
+if (!all(expected_terms %in% M3_coefficients$term)) {
+  stop('Unexpected M3 term names; check factor reference level and model formula.')
+}
+
+print(M3_coefficients, row.names = FALSE)
+write.csv(M3_coefficients,
+          'results/M3_group_and_interaction_coefficients_AE10.csv',
+          row.names = FALSE)
+capture.output(summary(M3), file = 'results/M3_summary_AE10.txt')
+
+# The treatment-related coefficients in M1 and M3 are directly comparable
+# in the same parameterization; their Wald tests need not agree.
+M1_coefficients <- as.data.frame(summary(M1)$coefficients$cond)
+M1_coefficients$term <- rownames(M1_coefficients)
+rownames(M1_coefficients) <- NULL
+compare_terms <- c('group2mg', 'group2mg:time')
+M3_vs_M1 <- data.frame(
+  term = compare_terms,
+  M3_estimate = M3_coefficients$Estimate[match(compare_terms, M3_coefficients$term)],
+  M3_SE = M3_coefficients[['Std. Error']][match(compare_terms, M3_coefficients$term)],
+  M3_Wald_p = M3_coefficients[['Pr(>|z|)']][match(compare_terms, M3_coefficients$term)],
+  M1_estimate = M1_coefficients$Estimate[match(compare_terms, M1_coefficients$term)],
+  M1_SE = M1_coefficients[['Std. Error']][match(compare_terms, M1_coefficients$term)],
+  M1_Wald_p = M1_coefficients[['Pr(>|z|)']][match(compare_terms, M1_coefficients$term)]
+)
+print(M3_vs_M1)
+write.csv(M3_vs_M1, 'results/M3_vs_M1_treatment_coefficients_R2.csv',
+          row.names = FALSE)
+
 
 
 bell_model_summary <- data.frame(
@@ -453,6 +535,29 @@ print(lrt_treatment_fixed)
 print(lrt_random_treatment)
 print(lrt_random_no_treatment)
 
+# Save likelihood-ratio comparisons with a clear, stable mapping.
+# For M1 vs M3 and M2 vs M4, random-effect variance parameters lie
+# on the boundary under the null; ordinary chi-square p-values require
+# caution. They are reported for reproduction of the manuscript,
+# not as exact finite-sample reference distributions.
+lrt_csv <- data.frame(
+  Comparison = c('M1 vs M2', 'M3 vs M4', 'M1 vs M3', 'M2 vs M4'),
+  LR = c(2 * (as.numeric(logLik(M1)) - as.numeric(logLik(M2))),
+         2 * (as.numeric(logLik(M3)) - as.numeric(logLik(M4))),
+         2 * (as.numeric(logLik(M1)) - as.numeric(logLik(M3))),
+         2 * (as.numeric(logLik(M2)) - as.numeric(logLik(M4)))),
+  df = c(attr(logLik(M1), 'df') - attr(logLik(M2), 'df'),
+         attr(logLik(M3), 'df') - attr(logLik(M4), 'df'),
+         attr(logLik(M1), 'df') - attr(logLik(M3), 'df'),
+         attr(logLik(M2), 'df') - attr(logLik(M4), 'df'))
+)
+# Consistent chi-square reference p-values for the tabulated LR statistics.
+lrt_csv$chi_square_p <- stats::pchisq(pmax(0, lrt_csv$LR), df = lrt_csv$df,
+                                     lower.tail = FALSE)
+write.csv(lrt_csv, 'results/bolus_Bell_M1_M4_LR_statistics.csv',
+          row.names = FALSE)
+
+
 
 # ======================================================================
 # RANDOM-EFFECT INFERENCE
@@ -495,9 +600,9 @@ rownames(ci_re_df) <- NULL
 
 
 random_effect_table <- ci_re_df %>%
-  transmute(
+  dplyr::transmute(
     
-    Parameter = case_when(
+    Parameter = dplyr::case_when(
       
       grepl(
         "Std.Dev.*Intercept",
@@ -539,6 +644,17 @@ write.csv(
   "results/bolus_bell_random_effect_CI.csv",
   row.names = FALSE
 )
+write.csv(ci_re_df, 'results/bolus_bell_random_effect_CI_full.csv',
+          row.names = FALSE)
+random_latex_data <- random_effect_table
+names(random_latex_data)[names(random_latex_data) == '95% CI'] <- '95\\% CI'
+random_latex <- knitr::kable(
+  random_latex_data, format = 'latex', booktabs = TRUE,
+  escape = FALSE,
+  caption = 'BellMM random-effect standard deviations and correlation with 95\\% Wald confidence intervals.',
+  label = 'bell_random_ci'
+)
+writeLines(as.character(random_latex), 'results/bolus_bell_random_effect_CI_table.tex')
 
 
 # ======================================================================
@@ -771,7 +887,8 @@ rqr_gp_fallback <- function(
   
   alpha_raw <- 1 - 1 / phi
   
-  # Numerical safeguard used in the original implementation
+  # Numerical safeguard used in the original R1 implementation.
+  # This fallback is only invoked when native glmmTMB RQR is unavailable.
   alpha <- pmin(
     pmax(alpha_raw, -0.99),
     0.999
@@ -1008,8 +1125,8 @@ get_ds_residuals <- function(
     )
     
     if (
-      length(native_result) > 0 &&
-      any(is.finite(native_result))
+      length(native_result) == nrow(bolus_dat) &&
+      all(is.finite(native_result))
     ) {
       return(native_result)
     }
@@ -1203,7 +1320,7 @@ print(rqr_check)
 # 21. Combined residual data frame
 # ----------------------------------------------------------------------
 
-rqr_df <- bind_rows(
+rqr_df <- dplyr::bind_rows(
   
   data.frame(
     Model = "PoissonMM",
@@ -1299,7 +1416,7 @@ rqr_summary <- rqr_df %>%
     Model,
     Type
   ) %>%
-  summarise(
+  dplyr::summarise(
     N = sum(is.finite(RQR)),
     Mean = mean(
       RQR,
@@ -1501,13 +1618,16 @@ print(p_worm)
 # 26. Save the manuscript worm plot
 # ----------------------------------------------------------------------
 
-ggsave(
-  filename = "worm.pdf",
-  plot = p_worm,
-  width = 8.5,
-  height = 8.5,
-  device = cairo_pdf
-)
+# The manuscript expects worm.pdf in the repository root.
+# On Windows, grDevices::cairo_pdf may not be available; use base pdf
+# in that case, without changing the plotted data.
+if (isTRUE(capabilities('cairo'))) {
+  ggplot2::ggsave('worm.pdf', plot = p_worm, width = 8.5, height = 8.5,
+                  device = grDevices::cairo_pdf)
+} else {
+  ggplot2::ggsave('worm.pdf', plot = p_worm, width = 8.5, height = 8.5,
+                  device = grDevices::pdf)
+}
 
 
 # Optional high-resolution preview
@@ -1536,14 +1656,9 @@ capture.output(
 sessionInfo()
 
 
-# ======================================================================
-# 29. Reproducibility information
-# ======================================================================
-
-capture.output(
-  sessionInfo(),
-  file =
-    "results/sessionInfo_bolus.txt"
-)
-
-sessionInfo()
+# Save fitted models for subsequent verification (not a substitute for
+# running this source file with the declared glmmTMB version).
+saveRDS(list(fits_all = fits_all, bell_four = bell_four),
+        file = 'results/bolus_fitted_models_R2.rds')
+cat('\nBolus R2 application completed.\n')
+cat('Tabular outputs in results/; figures: worm.pdf, worm.png, bolus_RQR_QQ.pdf\n')
